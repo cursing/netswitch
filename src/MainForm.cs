@@ -7,6 +7,12 @@ public sealed class MainForm : Form
 {
     readonly Settings _cfg = Settings.Load();
     Redirector? _redirector;
+    SocksProxy? _proxy;
+    bool _defaultMobile;
+    static readonly string[] Launchers = { "steam", "steamwebhelper", "EpicGamesLauncher", "Battle.net", "EADesktop", "upc", "RiotClientServices", "GalaxyClient" };
+    readonly ComboBox _chromeLine = LineBox(), _torrentLine = LineBox();
+    readonly RadioButton _noDriver = new() { Text = "Χωρίς driver (Chrome και torrent)", AutoSize = true };
+    readonly RadioButton _driver = new() { Text = "Με WinDivert (όλες οι εφαρμογές της λίστας)", AutoSize = true };
     List<Adapter> _adapters = new();
     bool _loading, _busy;
     long _lastVdsl = -1, _lastMobile = -1;
@@ -27,6 +33,13 @@ public sealed class MainForm : Form
 
     static ComboBox Combo() => new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 340 };
 
+    static ComboBox LineBox()
+    {
+        var c = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 110 };
+        c.Items.AddRange(new object[] { "VDSL", "Κινητό" });
+        return c;
+    }
+
     static Button Btn(string text, EventHandler click)
     {
         var b = new Button { Text = text, AutoSize = true, Padding = new(8, 4, 8, 4) };
@@ -46,7 +59,7 @@ public sealed class MainForm : Form
         Text = $"NetSwitch {Updater.Current.ToString(3)}";
         Font = new Font("Segoe UI", 10);
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(620, 680);
+        ClientSize = new Size(640, 860);
         StartPosition = FormStartPosition.CenterScreen;
 
         _grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Εφαρμογή", ReadOnly = true, FillWeight = 65 });
@@ -68,9 +81,13 @@ public sealed class MainForm : Form
         Add(Row(new Label { Text = "Κινητό", Width = 70 }, _mobile));
         Add(_speedV);
         Add(_speedM);
+        Add(Row(_noDriver, _driver));
         Add(Row(Btn("Gaming + Download", (_, _) => Dual()),
                 Btn("Όλα από VDSL", (_, _) => Single(false)),
                 Btn("Όλα από κινητό", (_, _) => Single(true))));
+        Add(Row(new Label { Text = "Chrome", Width = 90 }, _chromeLine, Btn("Άνοιγμα παραθύρου downloads", (_, _) => OpenChrome())));
+        Add(Row(new Label { Text = "qBittorrent", Width = 90 }, _torrentLine));
+        Add(new Label { Text = "qBittorrent (μία φορά): Options, Web UI, ενεργοποίηση στη θύρα 8080 και «Bypass authentication for clients on localhost».", AutoSize = true, MaximumSize = new Size(600, 0) });
         Add(_status);
         Add(_grid, true);
         Add(Row(Btn("Ανανέωση λίστας", (_, _) => { LoadAdapters(); LoadApps(); }),
@@ -79,6 +96,22 @@ public sealed class MainForm : Form
         Add(_guard);
         Add(_startup);
         Controls.Add(layout);
+
+        _chromeLine.SelectedIndex = _cfg.ChromeMobile ? 1 : 0;
+        _torrentLine.SelectedIndex = _cfg.TorrentMobile ? 1 : 0;
+        _chromeLine.SelectedIndexChanged += (_, _) => SetChrome(_chromeLine.SelectedIndex == 1);
+        _torrentLine.SelectedIndexChanged += async (_, _) => await SetTorrent(_torrentLine.SelectedIndex == 1);
+
+        _driver.Checked = _cfg.UseDriver;
+        _noDriver.Checked = !_cfg.UseDriver;
+        _grid.Enabled = _cfg.UseDriver;
+        _driver.CheckedChanged += (_, _) =>
+        {
+            _cfg.UseDriver = _driver.Checked;
+            _cfg.Save();
+            _grid.Enabled = _driver.Checked;
+            if (!_driver.Checked && _redirector != null) { StopRedirect(); SetStatus("Ο driver ξεφορτώθηκε."); }
+        };
 
         _guard.Text = string.Join(", ", _cfg.GuardGames);
         _guard.Leave += (_, _) => SaveGuard();
@@ -116,9 +149,12 @@ public sealed class MainForm : Form
         {
             _timer.Stop();
             SaveGuard();
+            StopProxy();
             StopRedirect();
             var (v, m) = (Selected(_vdsl), Selected(_mobile));
             if (v != null && m != null) Net.AutoMetric(v, m);
+            if (_cfg.TorrentMobile && v != null)
+                try { QBittorrent.SetInterface(_cfg.QbPort, v.Name).Wait(3000); } catch { /* qBittorrent closed */ }
             _tray.Visible = false;
         };
     }
@@ -143,6 +179,7 @@ public sealed class MainForm : Form
     void SaveAdapters()
     {
         if (_loading) return;
+        StopProxy();
         _cfg.VdslId = Selected(_vdsl)?.Id ?? _cfg.VdslId;
         _cfg.MobileId = Selected(_mobile)?.Id ?? _cfg.MobileId;
         _cfg.Save();
@@ -173,7 +210,19 @@ public sealed class MainForm : Form
         if (_loading || e.RowIndex < 0 || e.ColumnIndex != 1) return;
         var name = (string)_grid.Rows[e.RowIndex].Cells[0].Value!;
         _cfg.MobileApps.RemoveAll(n => n.Equals(name, StringComparison.OrdinalIgnoreCase));
-        if ((string)_grid.Rows[e.RowIndex].Cells[1].Value! == "Κινητό") _cfg.MobileApps.Add(name);
+        if ((string)_grid.Rows[e.RowIndex].Cells[1].Value! == "Κινητό")
+        {
+            _cfg.MobileApps.Add(name);
+            // Adding a launcher while the driver is active needs the same warning.
+            if (_redirector != null && Launchers.Contains(name, StringComparer.OrdinalIgnoreCase) && !ConfirmDriver())
+            {
+                _cfg.MobileApps.Remove(name);
+                _loading = true;
+                _grid.Rows[e.RowIndex].Cells[1].Value = "VDSL";
+                _loading = false;
+                return;
+            }
+        }
         _cfg.Save();
         if (_redirector != null) Dual();   // apply at once
     }
@@ -197,19 +246,27 @@ public sealed class MainForm : Form
     {
         SaveGuard();
         if (!Pair(out var v, out var m)) return;
+        if (!_cfg.UseDriver)
+        {
+            StopRedirect();
+            VdslDefault(v, m);
+            SetStatus("VDSL κύρια γραμμή, χωρίς driver. Άνοιξε Chrome από κινητό ή qBittorrent για downloads.");
+            return;
+        }
         var running = RunningGame();
         if (running != null)
         {
             MessageBox.Show(this, $"Το {running} είναι ανοιχτό και βρίσκεται στη λίστα προστασίας.", "NetSwitch");
             return;
         }
+        if (_redirector == null && !ConfirmDriver()) return;
         try
         {
             StopRedirect();
-            Net.Prefer(v, m);
+            VdslDefault(v, m);
             _redirector = new Redirector(_cfg.MobileApps, m);
             _redirector.Start();
-            SetStatus("Διαχωρισμός ενεργός (driver φορτωμένος). Κάνε pause/resume στα downloads.");
+            SetStatus("Διαχωρισμός με WinDivert ενεργός (driver φορτωμένος). Κάνε pause/resume στα downloads.");
         }
         catch (Exception ex)
         {
@@ -218,12 +275,88 @@ public sealed class MainForm : Form
         }
     }
 
+    bool ConfirmDriver()
+    {
+        var launchers = _cfg.MobileApps.Where(a => Launchers.Contains(a, StringComparer.OrdinalIgnoreCase)).ToList();
+        var text = "Θα φορτωθεί ο driver WinDivert.\n\n" +
+                   (launchers.Count > 0 ? $"Launchers στο «Κινητό»: {string.Join(", ", launchers)}\n\n" : "") +
+                   "Τα παιχνίδια με anti-cheat μπορεί να τον απορρίψουν ή να σε κάνουν ban. Δεν υπάρχει εγγύηση.\n\nΝα συνεχίσω;";
+        ShowWindow();
+        return MessageBox.Show(this, text, "Προσοχή", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+    }
+
+    // Connections are reset only when leaving "all mobile", so bound downloads keep running.
+    void VdslDefault(Adapter v, Adapter m)
+    {
+        Net.Prefer(v, m);
+        if (_defaultMobile) Net.ResetConnections(m.Ip);
+        _defaultMobile = false;
+    }
+
+    void OpenChrome()
+    {
+        if (!Pair(out var v, out var m)) return;
+        try
+        {
+            if (_proxy == null)
+            {
+                var proxy = new SocksProxy(_cfg.ChromeMobile ? m : v);
+                proxy.Start();
+                _proxy = proxy;
+            }
+            ChromeLauncher.Start();
+            SetStatus($"Άνοιξε το Chrome των downloads ({(_cfg.ChromeMobile ? "κινητό" : "VDSL")}). Άφησε το NetSwitch ανοιχτό.");
+        }
+        catch (Exception ex)
+        {
+            StopProxy();
+            SetStatus("Σφάλμα: " + ex.Message);
+        }
+    }
+
+    void SetChrome(bool mobile)
+    {
+        _cfg.ChromeMobile = mobile;
+        _cfg.Save();
+        var line = Selected(mobile ? _mobile : _vdsl);
+        if (_proxy == null || line == null) return;
+        _proxy.Use(line);
+        SetStatus($"Chrome downloads: {(mobile ? "κινητό" : "VDSL")}.");
+    }
+
+    async Task SetTorrent(bool mobile)
+    {
+        _cfg.TorrentMobile = mobile;
+        _cfg.Save();
+        var line = Selected(mobile ? _mobile : _vdsl);
+        if (line == null) return;
+        try
+        {
+            await QBittorrent.SetInterface(_cfg.QbPort, line.Name);
+            SetStatus($"qBittorrent: {(mobile ? "κινητό" : "VDSL")}.");
+        }
+        catch (Exception ex)
+        {
+            SetStatus("Το qBittorrent δεν άλλαξε γραμμή. Είναι ανοιχτό με ενεργό Web UI; " + ex.Message);
+        }
+    }
+
+    void StopProxy()
+    {
+        _proxy?.Dispose();
+        _proxy = null;
+    }
+
     void Single(bool useMobile)
     {
         if (!Pair(out var v, out var m)) return;
         StopRedirect();
         if (useMobile) Net.Prefer(m, v); else Net.Prefer(v, m);
         Net.ResetConnections(useMobile ? v.Ip : m.Ip);
+        _defaultMobile = useMobile;
+        _chromeLine.SelectedIndex = useMobile ? 1 : 0;
+        _torrentLine.SelectedIndex = useMobile ? 1 : 0;
         var driver = Redirector.DriverRunning() ? "ΠΡΟΣΟΧΗ: ο driver είναι ακόμα φορτωμένος, κάνε επανεκκίνηση" : "driver ξεφορτωμένος";
         SetStatus($"Όλα από {(useMobile ? "κινητό" : "VDSL")} ({driver})");
     }
