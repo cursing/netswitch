@@ -1,0 +1,34 @@
+name: release
+on:
+  push:
+    branches: [main]
+    paths: ['src/**', '.github/workflows/release.yml']
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Build
+        shell: pwsh
+        run: |
+          $v = "1.0.${{ github.run_number }}"
+          dotnet publish src/NetSwitch.csproj -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:Version=$v -o out
+          Invoke-WebRequest https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip -OutFile wd.zip
+          if ((Get-FileHash wd.zip).Hash -ne "63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15") { throw "WinDivert checksum mismatch" }
+          Expand-Archive wd.zip wd
+          Copy-Item wd/*/x64/WinDivert.dll, wd/*/x64/WinDivert64.sys out/
+          Copy-Item wd/*/LICENSE out/WinDivert-LICENSE.txt
+          Remove-Item out/*.pdb
+          Compress-Archive out/* NetSwitch.zip
+          (Get-FileHash NetSwitch.zip).Hash | Set-Content NetSwitch.zip.sha256
+          "VERSION=v$v" >> $env:GITHUB_ENV
+      - name: Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:VERSION NetSwitch.zip NetSwitch.zip.sha256 --title $env:VERSION --notes "NetSwitch $env:VERSION"
