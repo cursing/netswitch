@@ -54,6 +54,7 @@ public sealed class Redirector : IDisposable
         _listener.Start(512);
         _relayPort = ((IPEndPoint)_listener.LocalEndpoint).Port;
 
+        Driver.Prepare();
         var exe = Environment.ProcessPath;
         Net.Run("netsh", "advfirewall firewall delete rule name=NetSwitch");
         Net.Run("netsh", $"advfirewall firewall add rule name=NetSwitch dir=in action=allow protocol=TCP program=\"{exe}\"");

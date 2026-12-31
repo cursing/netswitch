@@ -16,19 +16,21 @@ jobs:
       - name: Build
         shell: pwsh
         run: |
-          $v = "1.0.${{ github.run_number }}"
-          dotnet publish src/NetSwitch.csproj -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:Version=$v -o out
+          $ErrorActionPreference = "Stop"
+          $v = "2.0.${{ github.run_number }}"
           Invoke-WebRequest https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip -OutFile wd.zip
           if ((Get-FileHash wd.zip).Hash -ne "63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15") { throw "WinDivert checksum mismatch" }
           Expand-Archive wd.zip wd
-          Copy-Item wd/*/x64/WinDivert.dll, wd/*/x64/WinDivert64.sys out/
-          Copy-Item wd/*/LICENSE out/WinDivert-LICENSE.txt
-          Remove-Item out/*.pdb
-          Compress-Archive out/* NetSwitch.zip
-          (Get-FileHash NetSwitch.zip).Hash | Set-Content NetSwitch.zip.sha256
+          New-Item -ItemType Directory src/driver | Out-Null
+          Copy-Item wd/*/x64/WinDivert.dll, wd/*/x64/WinDivert64.sys src/driver/
+          Copy-Item wd/*/LICENSE WinDivert-LICENSE.txt
+          dotnet publish src/NetSwitch.csproj -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:DebugType=none -p:Version=$v -o out
+          if ($LASTEXITCODE -ne 0) { throw "Build failed" }
+          Copy-Item out/NetSwitch.exe NetSwitch.exe
+          (Get-FileHash NetSwitch.exe).Hash | Set-Content NetSwitch.exe.sha256
           "VERSION=v$v" >> $env:GITHUB_ENV
       - name: Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create $env:VERSION NetSwitch.zip NetSwitch.zip.sha256 --title $env:VERSION --notes "NetSwitch $env:VERSION"
+        run: gh release create $env:VERSION NetSwitch.exe NetSwitch.exe.sha256 WinDivert-LICENSE.txt --title $env:VERSION --notes "NetSwitch $env:VERSION. Κατέβασε μόνο το NetSwitch.exe."

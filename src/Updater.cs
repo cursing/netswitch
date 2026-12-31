@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.IO.Compression;
 using System.Net.Http.Json;
 using System.Reflection;
 using System.Security.Cryptography;
@@ -18,7 +17,12 @@ public static class Updater
 
     public static Version Current => Assembly.GetExecutingAssembly().GetName().Version!;
 
-    // Returns true when an update was started and the app must exit.
+    public static void Cleanup()
+    {
+        try { File.Delete(Environment.ProcessPath + ".old"); } catch { /* still in use */ }
+    }
+
+    // Returns true when the new version was started and the app must exit.
     public static async Task<bool> Check(Func<Version, bool> confirm)
     {
         using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
@@ -27,29 +31,22 @@ public static class Updater
         if (rel == null || !Version.TryParse(rel.Tag.TrimStart('v'), out var latest)) return false;
         if (latest <= new Version(Current.Major, Current.Minor, Current.Build) || !confirm(latest)) return false;
 
-        var zip = rel.Assets.First(a => a.Name == "NetSwitch.zip");
-        var sum = rel.Assets.First(a => a.Name == "NetSwitch.zip.sha256");
-        var data = await http.GetByteArrayAsync(zip.Url);
+        var exeAsset = rel.Assets.First(a => a.Name == "NetSwitch.exe");
+        var sum = rel.Assets.First(a => a.Name == "NetSwitch.exe.sha256");
+        var data = await http.GetByteArrayAsync(exeAsset.Url);
         var expected = (await http.GetStringAsync(sum.Url)).Trim().Split(' ')[0];
         if (!Convert.ToHexString(SHA256.HashData(data)).Equals(expected, StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Το αρχείο της ενημέρωσης δεν ταιριάζει με το checksum.");
 
-        var work = Path.Combine(Path.GetTempPath(), "NetSwitch-" + Guid.NewGuid().ToString("N"));
-        var files = Path.Combine(work, "files");
-        Directory.CreateDirectory(files);
-        ZipFile.ExtractToDirectory(new MemoryStream(data), files);
-
-        Redirector.UnloadDriver();
-        var app = AppContext.BaseDirectory.TrimEnd('\\');
-        static string Q(string s) => "'" + s.Replace("'", "''") + "'";
-        var script = Path.Combine(work, "update.ps1");
-        File.WriteAllText(script,
-            $"Wait-Process -Id {Environment.ProcessId} -ErrorAction SilentlyContinue\n" +
-            $"Start-Sleep -Seconds 1\n" +
-            $"Copy-Item -Path (Join-Path {Q(files)} '*') -Destination {Q(app)} -Recurse -Force\n" +
-            $"Start-Process {Q(Path.Combine(app, "NetSwitch.exe"))}\n", System.Text.Encoding.UTF8);
-        Process.Start(new ProcessStartInfo("powershell.exe", $"-NoProfile -ExecutionPolicy Bypass -File \"{script}\"")
-        { UseShellExecute = false, CreateNoWindow = true });
+        var exe = Environment.ProcessPath!;
+        var fresh = exe + ".new";
+        var old = exe + ".old";
+        await File.WriteAllBytesAsync(fresh, data);
+        // A running exe cannot be overwritten, but it can be renamed.
+        File.Move(exe, old, true);
+        try { File.Move(fresh, exe); }
+        catch { File.Move(old, exe); throw; }
+        Process.Start(new ProcessStartInfo(exe, "--updated") { UseShellExecute = false });
         return true;
     }
 }

@@ -3,9 +3,8 @@
 Windows εργαλείο για δύο συνδέσεις: VDSL για gaming, κινητό (hotspot ή USB tethering) για downloads.
 
 ## Εγκατάσταση
-1. Κατέβασε το `NetSwitch.zip` από τα Releases.
-2. Αποσυμπίεσέ το σε δικό του φάκελο.
-3. Τρέξε το `NetSwitch.exe` (ζητάει δικαιώματα administrator).
+Κατέβασε το `NetSwitch.exe` από τα Releases και τρέξε το (ζητάει δικαιώματα administrator).
+Περιέχει τον WinDivert 2.2.2 (LGPLv3, https://github.com/basil00/WinDivert).
 
 ## Λειτουργίες
 - **Όλα από VDSL / Όλα από κινητό**: αλλάζει μόνο την προτεραιότητα των adapters. Ο driver δεν φορτώνεται.
